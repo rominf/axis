@@ -889,6 +889,24 @@ fn send_response(listener_fd: i32, mut response: SeccompNotifResp) -> io::Result
     }
 }
 
+/// Reads one notification, refuses its syscall with `errno` and returns the
+/// syscall number, for tests that name what a filter sent to its listener.
+#[cfg(test)]
+pub(crate) fn refuse_notification(listener_fd: i32, errno: i32) -> io::Result<i32> {
+    let notif = recv_notification(listener_fd)?;
+    let response = SeccompNotifResp {
+        id: notif.id,
+        val: 0,
+        error: -errno,
+        flags: 0,
+    };
+    match send_response(listener_fd, response) {
+        // The task was killed while its syscall waited.
+        Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e),
+        _ => Ok(notif.data.nr),
+    }
+}
+
 fn validate_notification(listener_fd: i32, mut id: u64) -> Result<(), i32> {
     let ret = unsafe {
         libc::ioctl(

@@ -89,19 +89,34 @@ refuses a link whose source is outside the `read_write` paths, and Bubblewrap
 and MXC mount each granted path separately, so a link cannot cross from one
 into another.
 
-A policy that blocks `chdir`, `chmod`, `chown`, `link`, `symlink` or `close` in
-`process.blocked_syscalls` also blocks `fchdir`, `fchmod`, `fchown`, `linkat`,
-`symlinkat` or `close_range` respectively. Each blocked name blocks only itself
-and the variant listed here; for example, blocking `chmod` does not block
-`fchmodat`, and blocking `chown` does not block `fchownat`. A policy that names
-an extended attribute call there is rejected, because those calls are always
-refused.
+Some calls are allowed because they do what an allowed call already does:
+`waitid` waits for the command's own children like `wait4`; `getpgid` reads a
+process group like `getpgrp` and `getsid`; `getresuid` and `getresgid` read the
+command's own ids like `getuid` and `getgid`; `sched_getparam` reads a priority
+like `sched_getscheduler`; `readlinkat` reads a link like `readlink`. The POSIX
+timer calls (`timer_create`, `timer_settime`, `timer_gettime`,
+`timer_getoverrun`, `timer_delete`) and `rt_sigsuspend` are allowed too. A timer
+signals only the process that created it; one on another process's CPU clock
+tells it no more than `clock_gettime`, which is allowed, already reads. Without
+them, GNU `timeout` and the `wait` builtin of `sh` retry the refused
+`rt_sigsuspend` in a loop and use a whole CPU.
+
+A policy that blocks `chdir`, `chmod`, `chown`, `link`, `symlink`, `close`,
+`readlink`, `wait4`, `getpgrp`, `getuid`, `getgid`, `sched_getscheduler` or
+`pause` in `process.blocked_syscalls` also blocks `fchdir`, `fchmod`, `fchown`,
+`linkat`, `symlinkat`, `close_range`, `readlinkat`, `waitid`, `getpgid`,
+`getresuid`, `getresgid`, `sched_getparam` or `rt_sigsuspend` respectively.
+Each blocked name blocks only itself and the variant listed here; for example,
+blocking `chmod` does not block `fchmodat`, and blocking `chown` does not block
+`fchownat`. A policy that names an extended attribute call there is rejected,
+because those calls are always refused.
 
 These calls stay denied:
 
 | Syscalls | Why they stay denied | What you may see |
 | --- | --- | --- |
 | `getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`, `getxattrat`, `listxattrat`, `setxattr`, `lsetxattr`, `fsetxattr`, `setxattrat`, `removexattr`, `lremovexattr`, `fremovexattr`, `removexattrat` | Landlock does not check extended attribute calls, so they could read attributes of paths the policy denies, or change attributes of files it denies or grants read-only. | They fail with `EOPNOTSUPP` ("Operation not supported"), as on a filesystem without extended attributes. Tools such as `ls -l`, `sed -i` and `cp -p` then treat files as having no ACLs and continue without an error. |
+| `pidfd_open` | A pidfd can name any process the sandbox can see, and its `PIDFD_GET_INFO` `ioctl` reports that process's parent, user and group ids and cgroup even where the policy denies `/proc`. | `uv` and other tokio-based programs wait for their children with `SIGCHLD` instead and run normally. |
 | `setsid`, `setpgid` | The native provider ends the sandbox by killing its process group, and a process that leaves the group would survive. MXC allows them because its PID namespace contains the whole process tree. | On the native provider, `git` can print `fatal: setsid failed` after a successful commit when it starts background maintenance. `git config maintenance.auto false` avoids it. |
 
 ## Proxy Credential Handling

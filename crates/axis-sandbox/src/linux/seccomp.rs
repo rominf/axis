@@ -170,12 +170,17 @@ const WHITELIST: &[(u32, &str)] = &[
     (110, "getppid"),
     (111, "getpgrp"),
     (115, "getgroups"),
+    (118, "getresuid"), // reads the caller's own ids, like the allowed getuid and geteuid
+    (120, "getresgid"),
+    (121, "getpgid"), // reads a process group, like the allowed getpgrp and getsid
     (124, "getsid"),
     (125, "capget"), // read-only capability introspection for verifying privilege drop
+    (130, "rt_sigsuspend"), // waits for a signal; sh's wait and GNU timeout spin without it
     (131, "sigaltstack"),
     (137, "statfs"),
     (138, "fstatfs"),
     (140, "getpriority"),
+    (143, "sched_getparam"), // reads a priority, like the allowed sched_getscheduler
     (144, "sched_setscheduler"),
     (145, "sched_getscheduler"),
     (146, "sched_get_priority_max"),
@@ -187,12 +192,20 @@ const WHITELIST: &[(u32, &str)] = &[
     (204, "sched_getaffinity"),
     (217, "getdents64"),
     (218, "set_tid_address"),
+    // POSIX timers deliver signals only to the caller's own process or threads;
+    // GNU timeout uses them and falls back to alarm when refused.
+    (222, "timer_create"),
+    (223, "timer_settime"),
+    (224, "timer_gettime"),
+    (225, "timer_getoverrun"),
+    (226, "timer_delete"),
     (228, "clock_gettime"),
     (229, "clock_getres"),
     (230, "clock_nanosleep"),
     (231, "exit_group"),
     (232, "epoll_wait"),
     (233, "epoll_ctl"),
+    (247, "waitid"), // waits for the caller's own children, like the allowed wait4
     (257, "openat"),
     (258, "mkdirat"),
     (260, "fchownat"),
@@ -201,6 +214,7 @@ const WHITELIST: &[(u32, &str)] = &[
     (264, "renameat"),
     (265, "linkat"),
     (266, "symlinkat"),
+    (267, "readlinkat"),
     (268, "fchmodat"),
     (269, "faccessat"),
     (270, "pselect6"),
@@ -251,7 +265,8 @@ const UNSUPPORTED_XATTR_SYSCALLS: &[(u32, &str)] = &[
 ];
 
 /// Each pair is an allowed syscall and its fd or `*at` variant, which reaches
-/// the same checks. A policy that blocks the first by name blocks the second
+/// the same checks, or a sibling that does the same for another process or
+/// with more options. A policy that blocks the first by name blocks the second
 /// too, as it did when the variant was not allowlisted.
 const FD_AND_AT_VARIANTS: &[(&str, &str)] = &[
     ("chdir", "fchdir"),
@@ -260,6 +275,13 @@ const FD_AND_AT_VARIANTS: &[(&str, &str)] = &[
     ("link", "linkat"),
     ("symlink", "symlinkat"),
     ("close", "close_range"),
+    ("readlink", "readlinkat"),
+    ("wait4", "waitid"),
+    ("getpgrp", "getpgid"),
+    ("sched_getscheduler", "sched_getparam"),
+    ("pause", "rt_sigsuspend"),
+    ("getuid", "getresuid"),
+    ("getgid", "getresgid"),
 ];
 
 /// Allowed only when the policy asks for AMD GPU passthrough. The ROCm runtime
@@ -697,6 +719,12 @@ impl SeccompFilterSpec {
     }
 
     fn to_bpf(&self) -> Vec<BpfInsn> {
+        self.to_bpf_with_default_deny(errno_return())
+    }
+
+    /// `default_deny` is what a syscall outside the allowlist gets. Rules that
+    /// refuse a call for a reason of their own keep their own action.
+    fn to_bpf_with_default_deny(&self, default_deny: BpfInsn) -> Vec<BpfInsn> {
         let mut insns = Vec::new();
 
         insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARCH_OFFSET));
@@ -732,7 +760,7 @@ impl SeccompFilterSpec {
             ));
         }
 
-        insns.push(errno_return());
+        insns.push(default_deny);
         insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
         insns
     }
@@ -853,6 +881,20 @@ pub(crate) fn prepare_seccomp_with_options(
         insns.len(),
     );
     Ok(PreparedSeccompFilter { insns })
+}
+
+/// The filter `prepare_seccomp_with_options` builds, except that a syscall
+/// outside the allowlist goes to a user-notification listener instead of
+/// failing with `EPERM`, so a test can name it and then refuse it.
+#[cfg(test)]
+pub(crate) fn prepare_seccomp_notifying_default_deny(
+    policy: &ProcessPolicy,
+    options: SeccompOptions,
+) -> Result<PreparedSeccompFilter, String> {
+    let spec = SeccompFilterSpec::from_policy(policy, options)?;
+    Ok(PreparedSeccompFilter {
+        insns: spec.to_bpf_with_default_deny(user_notify_return()),
+    })
 }
 
 /// Apply seccomp-BPF in default-deny whitelist mode.
@@ -1627,6 +1669,68 @@ mod tests {
         }
     }
 
+    /// Siblings of allowed calls that reach no further: GNU timeout, `sh`'s
+    /// `wait`, Python, uv and Go programs fail or spin without them.
+    const SIBLINGS_OF_ALLOWED_SYSCALLS: &[(&str, libc::c_long)] = &[
+        ("getpgid", libc::SYS_getpgid),
+        ("getresuid", libc::SYS_getresuid),
+        ("getresgid", libc::SYS_getresgid),
+        ("rt_sigsuspend", libc::SYS_rt_sigsuspend),
+        ("sched_getparam", libc::SYS_sched_getparam),
+        ("timer_create", libc::SYS_timer_create),
+        ("timer_settime", libc::SYS_timer_settime),
+        ("timer_gettime", libc::SYS_timer_gettime),
+        ("timer_getoverrun", libc::SYS_timer_getoverrun),
+        ("timer_delete", libc::SYS_timer_delete),
+        ("waitid", libc::SYS_waitid),
+        ("readlinkat", libc::SYS_readlinkat),
+    ];
+
+    /// Calls that reach other processes and stay denied next to those siblings.
+    /// A pidfd for any host process exposes its ids and cgroup by `ioctl`.
+    const CROSS_PROCESS_SYSCALLS: &[(&str, libc::c_long)] = &[
+        ("pidfd_open", libc::SYS_pidfd_open),
+        ("pidfd_send_signal", libc::SYS_pidfd_send_signal),
+        ("pidfd_getfd", libc::SYS_pidfd_getfd),
+        ("rt_sigqueueinfo", libc::SYS_rt_sigqueueinfo),
+        ("rt_tgsigqueueinfo", libc::SYS_rt_tgsigqueueinfo),
+    ];
+
+    #[test]
+    fn every_backend_allows_siblings_of_allowed_syscalls() {
+        for (backend, options) in backend_seccomp_options() {
+            let spec = SeccompFilterSpec::from_policy(&ProcessPolicy::default(), options).unwrap();
+
+            for &(syscall, nr) in SIBLINGS_OF_ALLOWED_SYSCALLS {
+                assert_eq!(syscall_number(syscall), Some(nr as u32), "{syscall}");
+                let nr = nr as u32;
+                assert_eq!(
+                    spec.decision_for(AUDIT_ARCH_X86_64, nr, [0; 6]),
+                    FilterDecision::Allow,
+                    "{backend}: {syscall} should be allowed"
+                );
+                assert_eq!(
+                    bpf_decision_for(&spec, AUDIT_ARCH_X86_64, nr, [0; 6]),
+                    FilterDecision::Allow,
+                    "{backend}: {syscall} should be allowed by generated BPF"
+                );
+            }
+            for &(syscall, nr) in CROSS_PROCESS_SYSCALLS {
+                let nr = nr as u32;
+                assert_eq!(
+                    spec.decision_for(AUDIT_ARCH_X86_64, nr, [0; 6]),
+                    FilterDecision::Errno(libc::EPERM),
+                    "{backend}: {syscall} should stay denied"
+                );
+                assert_eq!(
+                    bpf_decision_for(&spec, AUDIT_ARCH_X86_64, nr, [0; 6]),
+                    FilterDecision::Errno(libc::EPERM),
+                    "{backend}: {syscall} should stay denied by generated BPF"
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_backend_refuses_unconfined_xattr_syscalls_as_unsupported() {
         for (backend, options) in backend_seccomp_options() {
@@ -2330,6 +2434,36 @@ mod tests {
     }
 
     #[test]
+    fn runtime_siblings_of_allowed_syscalls_reach_the_kernel() {
+        for (name, probe) in [
+            ("waitid", probe_waitid_child as unsafe fn() -> libc::c_long),
+            ("getpgid", probe_getpgid_self),
+            ("getresuid and getresgid", probe_getresuid_getresgid),
+            ("sched_getparam", probe_sched_getparam_self),
+            ("readlinkat", probe_readlinkat_self_exe),
+            ("POSIX timer calls", probe_posix_timer_lifecycle),
+        ] {
+            assert_eq!(
+                run_seccomp_probe(&ProcessPolicy::default(), SeccompOptions::default(), probe),
+                PROBE_ALLOWED,
+                "{name} should pass the kernel filter"
+            );
+        }
+        // Returns only once a handled signal arrives, with EINTR; a refusal
+        // returns at once with EPERM, and a caller that retries spins.
+        assert_eq!(
+            run_seccomp_errno_probe(
+                &ProcessPolicy::default(),
+                SeccompOptions::default(),
+                probe_rt_sigsuspend_until_alarm,
+                libc::EINTR,
+            ),
+            PROBE_ALLOWED,
+            "rt_sigsuspend should wait for the signal"
+        );
+    }
+
+    #[test]
     fn runtime_unconfined_xattr_syscalls_return_eopnotsupp() {
         for (name, probe) in [
             (
@@ -2906,6 +3040,107 @@ mod tests {
     /// Fails with `EOPNOTSUPP` only if every read does. Unfiltered, the kernel
     /// answers these with `ENODATA` or an empty list, and the `*xattrat` calls
     /// with `EINVAL` for the zero-size argument or `ENOSYS` before Linux 6.13.
+    unsafe fn probe_waitid_child() -> libc::c_long {
+        unsafe {
+            let pid = libc::fork();
+            if pid < 0 {
+                return -1;
+            }
+            if pid == 0 {
+                libc::_exit(0);
+            }
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED) as libc::c_long
+        }
+    }
+
+    unsafe fn probe_getpgid_self() -> libc::c_long {
+        unsafe { libc::getpgid(0) as libc::c_long }
+    }
+
+    unsafe fn probe_getresuid_getresgid() -> libc::c_long {
+        let (mut real, mut effective, mut saved) = (0, 0, 0);
+        unsafe {
+            if libc::getresuid(&mut real, &mut effective, &mut saved) < 0 {
+                return -1;
+            }
+            libc::getresgid(&mut real, &mut effective, &mut saved) as libc::c_long
+        }
+    }
+
+    unsafe fn probe_sched_getparam_self() -> libc::c_long {
+        unsafe {
+            let mut param: libc::sched_param = std::mem::zeroed();
+            libc::sched_getparam(0, &mut param) as libc::c_long
+        }
+    }
+
+    unsafe fn probe_readlinkat_self_exe() -> libc::c_long {
+        let mut buf = [0_u8; 256];
+        unsafe {
+            libc::syscall(
+                libc::SYS_readlinkat,
+                libc::AT_FDCWD,
+                c"/proc/self/exe".as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        }
+    }
+
+    /// Creates, arms, reads and deletes a timer that delivers no signal.
+    unsafe fn probe_posix_timer_lifecycle() -> libc::c_long {
+        unsafe {
+            let mut event: libc::sigevent = std::mem::zeroed();
+            event.sigev_notify = libc::SIGEV_NONE;
+            let mut timer: libc::timer_t = std::ptr::null_mut();
+            if libc::timer_create(libc::CLOCK_MONOTONIC, &mut event, &mut timer) < 0 {
+                return -1;
+            }
+            let mut spec: libc::itimerspec = std::mem::zeroed();
+            spec.it_value.tv_sec = 60;
+            if libc::timer_settime(timer, 0, &spec, std::ptr::null_mut()) < 0
+                || libc::timer_gettime(timer, &mut spec) < 0
+                || libc::timer_getoverrun(timer) < 0
+            {
+                return -1;
+            }
+            libc::timer_delete(timer) as libc::c_long
+        }
+    }
+
+    extern "C" fn ignore_signal(_: libc::c_int) {}
+
+    /// Blocks SIGALRM, arms a 10 ms interval timer, and waits with it unblocked.
+    unsafe fn probe_rt_sigsuspend_until_alarm() -> libc::c_long {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore_signal as extern "C" fn(libc::c_int) as usize;
+            let mut blocked: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGALRM);
+            let timer = libc::itimerval {
+                it_interval: libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                },
+                it_value: libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 10_000,
+                },
+            };
+            if libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) < 0
+                || libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()) < 0
+                || libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) < 0
+            {
+                return 0;
+            }
+            let mut unblocked: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut unblocked);
+            libc::sigsuspend(&unblocked) as libc::c_long
+        }
+    }
+
     unsafe fn probe_xattr_reads() -> libc::c_long {
         let fd = unsafe { probe_pipe_read_end() };
         let mut path_buf = [0u8; 32];

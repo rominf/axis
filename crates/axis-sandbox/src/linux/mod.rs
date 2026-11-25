@@ -12,6 +12,8 @@ pub mod mxc;
 pub mod netns;
 pub mod resources;
 pub mod seccomp;
+#[cfg(test)]
+mod seccomp_conformance;
 pub mod strategy;
 pub(crate) mod vxn;
 
