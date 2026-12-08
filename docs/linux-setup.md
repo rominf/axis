@@ -99,14 +99,29 @@ timer calls (`timer_create`, `timer_settime`, `timer_gettime`,
 signals only the process that created it; one on another process's CPU clock
 tells it no more than `clock_gettime`, which is allowed, already reads. Without
 them, GNU `timeout` and the `wait` builtin of `sh` retry the refused
-`rt_sigsuspend` in a loop and use a whole CPU.
+`rt_sigsuspend` in a loop and use a whole CPU. GNU `timeout` still cannot stop
+its command, because `kill` stays denied wherever this filter applies: when the
+time runs out it waits for the command to finish on its own and then exits with
+status 124.
 
-A policy that blocks `chdir`, `chmod`, `chown`, `link`, `symlink`, `close`,
-`readlink`, `wait4`, `getpgrp`, `getuid`, `getgid`, `sched_getscheduler` or
-`pause` in `process.blocked_syscalls` also blocks `fchdir`, `fchmod`, `fchown`,
-`linkat`, `symlinkat`, `close_range`, `readlinkat`, `waitid`, `getpgid`,
-`getresuid`, `getresgid`, `sched_getparam` or `rt_sigsuspend` respectively.
-Each blocked name blocks only itself and the variant listed here; for example,
+A policy that blocks one of these calls in `process.blocked_syscalls` also
+blocks the sibling listed after it, which was refused before this change allowed
+it:
+
+| Blocked name | Also blocks |
+| --- | --- |
+| `chdir`, `chmod`, `chown` | `fchdir`, `fchmod`, `fchown` respectively |
+| `link`, `symlink`, `readlink` | `linkat`, `symlinkat`, `readlinkat` respectively |
+| `close` | `close_range` |
+| `wait4` | `waitid` |
+| `getpgrp`, `getsid` | `getpgid` |
+| `getuid`, `geteuid` | `getresuid` |
+| `getgid`, `getegid` | `getresgid` |
+| `sched_getscheduler` | `sched_getparam` |
+| `pause` | `rt_sigsuspend` |
+| `alarm`, `setitimer`, `timerfd_create` | `timer_create` |
+
+Each blocked name blocks only itself and the sibling listed here; for example,
 blocking `chmod` does not block `fchmodat`, and blocking `chown` does not block
 `fchownat`. A policy that names an extended attribute call there is rejected,
 because those calls are always refused.

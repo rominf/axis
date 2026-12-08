@@ -231,12 +231,15 @@ bash scripts/test_security_tier0.sh
   `slirp4netns`, `unshare`, `nsenter`, `iptables`, `ip6tables`,
   `iptables-restore`, `ip6tables-restore`, and the TUN device
   (`/dev/net/tun`); without them they fail rather than skip. CI also runs
-  three gated tests that skip, and still count as passed, unless their
+  four gated tests that skip, and still count as passed, unless their
   environment variable is set:
 
   ```bash
   AXIS_TEST_SECCOMP_NOTIFY_ATTRIBUTION=1 \
     cargo test --locked -p axis-sandbox gated_seccomp_notify_
+  AXIS_TEST_SECCOMP_CONFORMANCE=1 \
+    AXIS_REQUIRE_SECCOMP_CONFORMANCE_TOOLS=sh,timeout,python3,node,git,cargo,go \
+    cargo test --locked -p axis-sandbox gated_seccomp_conformance -- --nocapture
   AXIS_REQUIRE_MXC_RUNTIME_TESTS=1 PATH="$PWD/target/release:$PATH" \
     cargo test --locked -p axis-daemon \
     sandbox_mgr::tests::gated_sandbox_cannot_read_daemon_token -- --exact

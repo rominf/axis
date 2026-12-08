@@ -264,10 +264,12 @@ const UNSUPPORTED_XATTR_SYSCALLS: &[(u32, &str)] = &[
     (466, "removexattrat"),
 ];
 
-/// Each pair is an allowed syscall and its fd or `*at` variant, which reaches
-/// the same checks, or a sibling that does the same for another process or
-/// with more options. A policy that blocks the first by name blocks the second
-/// too, as it did when the variant was not allowlisted.
+/// Each pair is an allowed syscall and a sibling that serves the same purpose:
+/// its fd or `*at` variant, which reaches the same checks, or a call that reads
+/// the same ids, waits the same way or sets a timer by another interface. A
+/// policy that blocks the first by name blocks the second too, as it did when
+/// the sibling was not allowlisted, so allowing a sibling never weakens a
+/// policy written before.
 const FD_AND_AT_VARIANTS: &[(&str, &str)] = &[
     ("chdir", "fchdir"),
     ("chmod", "fchmod"),
@@ -278,10 +280,18 @@ const FD_AND_AT_VARIANTS: &[(&str, &str)] = &[
     ("readlink", "readlinkat"),
     ("wait4", "waitid"),
     ("getpgrp", "getpgid"),
+    ("getsid", "getpgid"),
     ("sched_getscheduler", "sched_getparam"),
     ("pause", "rt_sigsuspend"),
     ("getuid", "getresuid"),
+    ("geteuid", "getresuid"),
     ("getgid", "getresgid"),
+    ("getegid", "getresgid"),
+    // `timer_create` was refused before; a policy that blocks one of these
+    // timer interfaces keeps it refused.
+    ("alarm", "timer_create"),
+    ("setitimer", "timer_create"),
+    ("timerfd_create", "timer_create"),
 ];
 
 /// Allowed only when the policy asks for AMD GPU passthrough. The ROCm runtime
@@ -1817,6 +1827,67 @@ mod tests {
         }
     }
 
+    /// Written out independently of `FD_AND_AT_VARIANTS`, so dropping or
+    /// retargeting a pair there fails here. It compares the `WHITELIST`
+    /// entries a block denies at the default options; a pair whose sibling is
+    /// allowed only by an option needs a check of its own.
+    const EXPECTED_BLOCKED_VARIANTS: &[(&str, &[&str])] = &[
+        ("chdir", &["chdir", "fchdir"]),
+        ("chmod", &["chmod", "fchmod"]),
+        ("chown", &["chown", "fchown"]),
+        ("link", &["link", "linkat"]),
+        ("symlink", &["symlink", "symlinkat"]),
+        ("close", &["close", "close_range"]),
+        ("readlink", &["readlink", "readlinkat"]),
+        ("wait4", &["wait4", "waitid"]),
+        ("getpgrp", &["getpgrp", "getpgid"]),
+        ("getsid", &["getsid", "getpgid"]),
+        (
+            "sched_getscheduler",
+            &["sched_getscheduler", "sched_getparam"],
+        ),
+        ("pause", &["pause", "rt_sigsuspend"]),
+        ("getuid", &["getuid", "getresuid"]),
+        ("geteuid", &["geteuid", "getresuid"]),
+        ("getgid", &["getgid", "getresgid"]),
+        ("getegid", &["getegid", "getresgid"]),
+        ("alarm", &["alarm", "timer_create"]),
+        ("setitimer", &["setitimer", "timer_create"]),
+        ("timerfd_create", &["timerfd_create", "timer_create"]),
+    ];
+
+    #[test]
+    fn policy_blocking_a_syscall_blocks_exactly_the_expected_variants() {
+        let unblocked =
+            SeccompFilterSpec::from_policy(&ProcessPolicy::default(), SeccompOptions::default())
+                .unwrap();
+        for &(base, expected) in EXPECTED_BLOCKED_VARIANTS {
+            let policy = ProcessPolicy {
+                blocked_syscalls: vec![base.to_string()],
+                ..Default::default()
+            };
+            let spec = SeccompFilterSpec::from_policy(&policy, SeccompOptions::default()).unwrap();
+            let mut newly_denied: Vec<&str> = WHITELIST
+                .iter()
+                .filter(|&&(nr, _)| {
+                    unblocked.decision_for(AUDIT_ARCH_X86_64, nr, [0; 6]) == FilterDecision::Allow
+                        && bpf_decision_for(&spec, AUDIT_ARCH_X86_64, nr, [0; 6])
+                            == FilterDecision::Errno(libc::EPERM)
+                })
+                .map(|&(_, name)| name)
+                .collect();
+            newly_denied.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            assert_eq!(newly_denied, expected, "blocking {base}");
+        }
+        assert_eq!(
+            FD_AND_AT_VARIANTS.len(),
+            EXPECTED_BLOCKED_VARIANTS.len(),
+            "every pair in FD_AND_AT_VARIANTS needs an expected entry here"
+        );
+    }
+
     #[test]
     fn policy_naming_unsupported_xattr_syscall_is_rejected() {
         for &(syscall, _) in UNSUPPORTED_XATTR {
@@ -3037,9 +3108,6 @@ mod tests {
         }
     }
 
-    /// Fails with `EOPNOTSUPP` only if every read does. Unfiltered, the kernel
-    /// answers these with `ENODATA` or an empty list, and the `*xattrat` calls
-    /// with `EINVAL` for the zero-size argument or `ENOSYS` before Linux 6.13.
     unsafe fn probe_waitid_child() -> libc::c_long {
         unsafe {
             let pid = libc::fork();
@@ -3111,7 +3179,7 @@ mod tests {
 
     extern "C" fn ignore_signal(_: libc::c_int) {}
 
-    /// Blocks SIGALRM, arms a 10 ms interval timer, and waits with it unblocked.
+    /// Blocks SIGALRM, arms a one-shot 10 ms timer, and waits with it unblocked.
     unsafe fn probe_rt_sigsuspend_until_alarm() -> libc::c_long {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -3141,6 +3209,9 @@ mod tests {
         }
     }
 
+    /// Fails with `EOPNOTSUPP` only if every read does. Unfiltered, the kernel
+    /// answers these with `ENODATA` or an empty list, and the `*xattrat` calls
+    /// with `EINVAL` for the zero-size argument or `ENOSYS` before Linux 6.13.
     unsafe fn probe_xattr_reads() -> libc::c_long {
         let fd = unsafe { probe_pipe_read_end() };
         let mut path_buf = [0u8; 32];

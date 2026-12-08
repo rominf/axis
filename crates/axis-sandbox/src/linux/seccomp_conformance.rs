@@ -10,14 +10,19 @@
 //! what it would see in a sandbox. A refusal the tool is known to survive is
 //! listed with its reason in `Workload::tolerated`; any other fails the test.
 //!
+//! A control workload first checks that a refusal reaches the listener at
+//! all, so a harness that sees nothing cannot pass.
+//!
 //! Gated by `AXIS_TEST_SECCOMP_CONFORMANCE=1`. A tool missing from `PATH` is
-//! skipped and reported, unless `AXIS_TEST_SECCOMP_CONFORMANCE_REQUIRE` names
-//! it (comma-separated), in which case the test fails.
+//! skipped and reported, unless `AXIS_REQUIRE_SECCOMP_CONFORMANCE_TOOLS` names
+//! it (comma-separated), in which case the test fails; setting that variable
+//! without the gate fails too.
 
 use super::connect_attribution::{SeccompListenerPair, refuse_notification, send_listener_fd};
 use super::seccomp::{SeccompOptions, prepare_seccomp_notifying_default_deny};
 use axis_core::policy::ProcessPolicy;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -27,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const GATE: &str = "AXIS_TEST_SECCOMP_CONFORMANCE";
-const REQUIRE: &str = "AXIS_TEST_SECCOMP_CONFORMANCE_REQUIRE";
+const REQUIRE: &str = "AXIS_REQUIRE_SECCOMP_CONFORMANCE_TOOLS";
 const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A refusal the tool handles; the reason says how.
@@ -40,9 +45,11 @@ struct Workload {
     tolerated: &'static [Tolerated],
 }
 
-// The native backend refuses `setpgid`, `kill` and `tgkill`: it ends a sandbox
-// by its process group and has no PID namespace. Each workload that meets
-// them says what it loses.
+// The filter here has the default options, which native Landlock, native
+// Bubblewrap and the netns helper use. Every Linux backend that applies the
+// AXIS filter refuses `kill`; with the default options it also refuses
+// `setpgid` and `tgkill`, which MXC allows. Each workload that meets them says
+// what it loses.
 const NATIVE_SETPGID: libc::c_long = libc::SYS_setpgid;
 const NATIVE_TGKILL: libc::c_long = libc::SYS_tgkill;
 
@@ -55,12 +62,13 @@ fn workloads() -> Vec<Workload> {
         },
         Workload {
             tool: "timeout",
-            // Expires, so its timer and its signal wait both run.
+            // Expires, so its timer and its signal wait both run. Unable to
+            // signal `sleep`, it waits the full second for it.
             command: |timeout, _| {
                 let mut cmd = Command::new("/bin/sh");
                 cmd.args([
                     "-c",
-                    "\"$0\" 0.2 sleep 5; [ $? -eq 124 ]",
+                    "\"$0\" 0.2 sleep 1; [ $? -eq 124 ]",
                     &timeout.to_string_lossy(),
                 ]);
                 cmd
@@ -72,8 +80,8 @@ fn workloads() -> Vec<Workload> {
                 ),
                 (
                     libc::SYS_kill,
-                    "native backend: timeout cannot signal its command, so it exits 124 \
-                     and the command runs on until the sandbox ends",
+                    "the AXIS filter refuses kill: timeout cannot signal its command, \
+                     so it waits for the command to finish and then exits 124",
                 ),
             ],
         },
@@ -217,10 +225,8 @@ fn workloads() -> Vec<Workload> {
                     .env("MISE_STATE_DIR", dir.join("state"));
                 cmd
             },
-            tolerated: &[(
-                NATIVE_TGKILL,
-                "the Go runtime cannot preempt a running goroutine by signal and preempts at function calls",
-            )],
+            // Not observed yet: mise on the host this was written on is a snap.
+            tolerated: &[],
         },
     ]
 }
@@ -242,57 +248,104 @@ struct Outcome {
 /// this host is reported as such and not as a filter failure.
 fn baseline(workload: &Workload, tool: &Path) -> Result<(), String> {
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let output = (workload.command)(tool, scratch.path())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    if output.status.success() {
+    let outcome = run_command(
+        (workload.command)(tool, scratch.path()),
+        scratch.path(),
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    if outcome.success {
         Ok(())
     } else {
-        Err(format!(
-            "{}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        Err(outcome.detail)
     }
 }
 
 fn run_filtered(workload: &Workload, tool: &Path) -> io::Result<Outcome> {
     let scratch = tempfile::tempdir()?;
-    let filter = prepare_seccomp_notifying_default_deny(
-        &ProcessPolicy::default(),
-        SeccompOptions::default(),
-    )
-    .map_err(io::Error::other)?;
-    let mut pair = SeccompListenerPair::new()?;
-    let child_socket_fd = pair.child_fd().expect("new listener pair has a child end");
+    run_command_filtered((workload.command)(tool, scratch.path()), scratch.path())
+}
 
-    let mut cmd = (workload.command)(tool, scratch.path());
+fn run_command_filtered(cmd: Command, scratch: &Path) -> io::Result<Outcome> {
+    run_command(cmd, scratch, true)
+}
+
+/// Kills the command's process group and stops the refusal collector when
+/// dropped, so no return path leaves either running.
+struct GroupGuard {
+    group: libc::pid_t,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Runs `cmd` in a process group of its own, under the notifying filter when
+/// `filtered` is set; the filter refuses `setpgid`, so its processes cannot
+/// leave the group. The whole group is killed once the command exits or times
+/// out, so a descendant left behind can neither hold the test open nor
+/// outlive it.
+fn run_command(mut cmd: Command, scratch: &Path, filtered: bool) -> io::Result<Outcome> {
+    let stdout_path = scratch.join("conformance.stdout");
+    let stderr_path = scratch.join("conformance.stderr");
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let listener_fd = filter
-                .apply_current_process_with_listener()
-                .map_err(io::Error::from_raw_os_error)?;
-            let sent = send_listener_fd(child_socket_fd, listener_fd);
-            libc::close(listener_fd);
-            libc::close(child_socket_fd);
-            sent.map_err(io::Error::from_raw_os_error)
-        });
+        .stdout(File::create(&stdout_path)?)
+        .stderr(File::create(&stderr_path)?);
+
+    let mut pair = None;
+    if filtered {
+        let filter = prepare_seccomp_notifying_default_deny(
+            &ProcessPolicy::default(),
+            SeccompOptions::default(),
+        )
+        .map_err(io::Error::other)?;
+        let listener_pair = SeccompListenerPair::new()?;
+        let child_socket_fd = listener_pair
+            .child_fd()
+            .expect("new listener pair has a child end");
+        pair = Some(listener_pair);
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) < 0 || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let listener_fd = filter
+                    .apply_current_process_with_listener()
+                    .map_err(io::Error::from_raw_os_error)?;
+                let sent = send_listener_fd(child_socket_fd, listener_fd);
+                libc::close(listener_fd);
+                libc::close(child_socket_fd);
+                sent.map_err(io::Error::from_raw_os_error)
+            });
+        }
+    } else {
+        cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    pair.close_child_in_parent();
-    let listener_fd = pair.recv_listener_fd()?;
+    let guard = GroupGuard {
+        group: child.id() as libc::pid_t,
+        done: Arc::new(AtomicBool::new(false)),
+    };
 
-    let done = Arc::new(AtomicBool::new(false));
-    let collector = {
-        let done = Arc::clone(&done);
-        std::thread::spawn(move || collect_refusals(listener_fd, &done))
+    let collected = match pair.as_mut() {
+        Some(pair) => {
+            pair.close_child_in_parent();
+            let listener_fd = pair.recv_listener_fd()?;
+            let (sender, collected) = std::sync::mpsc::channel();
+            let done = Arc::clone(&guard.done);
+            std::thread::spawn(move || {
+                let _ = sender.send(collect_refusals(listener_fd, &done));
+            });
+            Some(collected)
+        }
+        None => None,
     };
 
     let deadline = Instant::now() + WORKLOAD_TIMEOUT;
@@ -301,23 +354,50 @@ fn run_filtered(workload: &Workload, tool: &Path) -> io::Result<Outcome> {
             break Some(status);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let output = child.wait_with_output()?;
-    done.store(true, Ordering::SeqCst);
-    let refused = collector
-        .join()
-        .map_err(|_| io::Error::other("refusal collector panicked"))??;
+    drop(guard);
+    if status.is_none() {
+        child.wait()?;
+    }
+    // A receive can wait on a task the group kill removed after the listener
+    // reported it, so the collector is not joined without a bound.
+    let refused = match collected {
+        Some(collected) => match collected.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => result?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::other(
+                    "refusal collector did not finish within 30s",
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("refusal collector panicked"));
+            }
+        },
+        None => BTreeMap::new(),
+    };
 
+    let tail = |path: &Path| {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = File::open(path) else {
+            return String::from("<unreadable>");
+        };
+        let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(length.saturating_sub(4096)));
+        let mut bytes = Vec::new();
+        let _ = file.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    };
     let detail = format!(
         "{}\nstdout: {}\nstderr: {}",
-        status.map_or("timed out".into(), |s| s.to_string()),
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        status.map_or_else(
+            || format!("timed out after {}s", WORKLOAD_TIMEOUT.as_secs()),
+            |s| s.to_string()
+        ),
+        tail(&stdout_path),
+        tail(&stderr_path)
     );
     Ok(Outcome {
         success: status.is_some_and(|s| s.success()),
@@ -400,10 +480,6 @@ fn find_tool(tool: &str) -> Option<PathBuf> {
 
 #[test]
 fn gated_seccomp_conformance_common_tools_reach_no_unreviewed_denial() {
-    if std::env::var(GATE).as_deref() != Ok("1") {
-        eprintln!("SKIP: seccomp conformance proof; set {GATE}=1");
-        return;
-    }
     let required: Vec<String> = std::env::var(REQUIRE)
         .unwrap_or_default()
         .split(',')
@@ -411,6 +487,14 @@ fn gated_seccomp_conformance_common_tools_reach_no_unreviewed_denial() {
         .filter(|tool| !tool.is_empty())
         .map(str::to_string)
         .collect();
+    if std::env::var(GATE).as_deref() != Ok("1") {
+        assert!(
+            required.is_empty(),
+            "{REQUIRE} requires tools, but {GATE}=1 is not set, so none would run"
+        );
+        eprintln!("SKIP: seccomp conformance proof; set {GATE}=1");
+        return;
+    }
     let known: Vec<&str> = workloads().iter().map(|w| w.tool).collect();
     for tool in &required {
         assert!(
@@ -425,6 +509,29 @@ fn gated_seccomp_conformance_common_tools_reach_no_unreviewed_denial() {
             .get(&nr)
             .map_or_else(|| format!("syscall {nr}"), |n| format!("{n} ({nr})"))
     };
+
+    // `nice` raises its niceness with `setpriority`, which the filter refuses;
+    // it warns and runs its command anyway. If that refusal does not reach the
+    // listener, nothing below could have failed.
+    let nice = find_tool("nice").expect(
+        "the control workload needs `nice` (GNU coreutils) on PATH; without it the proof \
+         cannot show that it sees refusals",
+    );
+    let scratch = tempfile::tempdir().expect("scratch directory for the control workload");
+    let mut control = Command::new(&nice);
+    control.args(["-n", "1", "true"]);
+    let control = run_command_filtered(control, scratch.path())
+        .unwrap_or_else(|err| panic!("control workload could not run: {err}"));
+    let setpriority = libc::SYS_setpriority as i32;
+    assert!(
+        control.success && control.refused.contains_key(&setpriority),
+        "control: the listener saw no refusal of {} from `nice -n 1 true`; \
+         or `nice` did not survive it, so the proof cannot be trusted. Refused: {:?}. {}",
+        name(setpriority),
+        control.refused,
+        control.detail
+    );
+
     let mut failures = Vec::new();
     let mut ran = 0;
     for workload in workloads() {

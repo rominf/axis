@@ -46,7 +46,7 @@ AXIS looks for `axis-seccomp-launcher` and `lxc-exec` beside `axis`, then in its
 - Run with a clean environment (`env -i PATH=/usr/bin:/bin HOME=...`), as CI does. Extra tools on `PATH`, such as another `python3`, change results.
 - `axis run` first tries axisd at `$XDG_RUNTIME_DIR/axis/axisd.sock` or `/tmp/axis-axisd.sock`, which on a shared host can be someone else's. Pass `--socket` with a path that does not exist to keep the run standalone.
 - Interactive programs need a terminal: `script -qfec "<cmd>" /dev/null`, or tmux. Ctrl-C reaches the program only as the byte `0x03` through the PTY bridge, so type it (`printf '\003'` into the script's stdin, or `tmux send-keys C-c`); a signal sent to `script` is not what a user does. To stop a stuck run, send SIGTERM to `axis`, which tears the sandbox down.
-- Do not wrap the command inside the sandbox with `timeout`: seccomp denies `timer_create`. Put `timeout` outside `axis run`.
+- Do not wrap the command inside the sandbox with `timeout`: seccomp denies `kill`, so `timeout` cannot stop the command; it waits for the command to finish and then exits 124. Put `timeout` outside `axis run`.
 - To see what seccomp denies: `strace -f -qq --status=failed -o trace.log axis run ...` and count `= -1 EPERM` by syscall. `prctl(PR_CAPBSET_DROP)` and `setsockopt(SO_*BUFFORCE)` failures come from Bubblewrap and MXC setup, not from the payload. Judge behavior only from runs without strace.
 - To find which allowed syscall matters, add it to `process.blocked_syscalls` in a copy of the policy and rerun; no rebuild needed. A name AXIS does not know fails the launch.
 - Run MXC as a non-root user. As root, Bubblewrap failed to set up its uid map on a host where the same non-root user could run it.
